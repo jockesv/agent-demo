@@ -1,0 +1,59 @@
+"""A small in-memory todo API used as the playground for the agent team."""
+
+from fastapi import FastAPI, HTTPException, status
+from pydantic import BaseModel, Field
+
+app = FastAPI(title="Todo API", version="0.1.0")
+
+
+class TodoIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+
+
+class Todo(BaseModel):
+    id: int
+    title: str
+    done: bool = False
+
+
+_todos: dict[int, Todo] = {}
+_next_id = 1
+
+
+def reset() -> None:
+    """Clear all todos. Used by the tests."""
+    global _next_id
+    _todos.clear()
+    _next_id = 1
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/todos")
+def list_todos() -> list[Todo]:
+    return list(_todos.values())
+
+
+@app.post("/todos", status_code=status.HTTP_201_CREATED)
+def create_todo(body: TodoIn) -> Todo:
+    global _next_id
+    todo = Todo(id=_next_id, title=body.title)
+    _todos[todo.id] = todo
+    _next_id += 1
+    return todo
+
+
+@app.get("/todos/{todo_id}")
+def get_todo(todo_id: int) -> Todo:
+    if todo_id not in _todos:
+        raise HTTPException(status_code=404, detail="Todo not found")
+    return _todos[todo_id]
+
+
+@app.delete("/todos/{todo_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_todo(todo_id: int) -> None:
+    if _todos.pop(todo_id, None) is None:
+        raise HTTPException(status_code=404, detail="Todo not found")
