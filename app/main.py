@@ -1,13 +1,17 @@
 """A small in-memory todo API used as the playground for the agent team."""
 
 from fastapi import FastAPI, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 app = FastAPI(title="Todo API", version="0.1.0")
 
 
 class TodoIn(BaseModel):
     title: str = Field(min_length=1, max_length=200)
+
+
+class TodoUpdate(BaseModel):
+    done: StrictBool
 
 
 class Todo(BaseModel):
@@ -51,6 +55,15 @@ def get_todo(todo_id: int) -> Todo:
     if todo_id not in _todos:
         raise HTTPException(status_code=404, detail="Todo not found")
     return _todos[todo_id]
+
+
+@app.patch("/todos/{todo_id}")
+def update_todo(todo_id: int, body: TodoUpdate) -> Todo:
+    if todo_id not in _todos:
+        raise HTTPException(status_code=404, detail="Todo not found")
+    todo = _todos[todo_id].model_copy(update={"done": body.done})
+    _todos[todo_id] = todo
+    return todo
 
 
 @app.delete("/todos/{todo_id}", status_code=status.HTTP_204_NO_CONTENT)
