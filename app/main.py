@@ -37,8 +37,14 @@ def health() -> dict[str, str]:
 
 
 @app.get("/todos")
-def list_todos() -> list[Todo]:
-    return list(_todos.values())
+def list_todos(done: bool | None = None, search: str | None = None) -> list[Todo]:
+    todos = list(_todos.values())
+    if done is not None:
+        todos = [todo for todo in todos if todo.done is done]
+    if search is not None:
+        search_term = search.casefold()
+        todos = [todo for todo in todos if search_term in todo.title.casefold()]
+    return todos
 
 
 @app.post("/todos", status_code=status.HTTP_201_CREATED)
