@@ -1,7 +1,9 @@
 """A small in-memory todo API used as the playground for the agent team."""
 
+from typing import Literal
+
 from fastapi import FastAPI, HTTPException, Query, status
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, Field, StrictBool, model_validator
 
 app = FastAPI(title="Todo API", version="0.1.0")
 
@@ -11,7 +13,19 @@ class TodoIn(BaseModel):
 
 
 class TodoUpdate(BaseModel):
-    done: StrictBool
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    done: StrictBool | None = None
+
+    @model_validator(mode="after")
+    def require_update_field(self) -> "TodoUpdate":
+        fields_set = self.model_fields_set
+        if not fields_set:
+            raise ValueError("At least one field must be provided")
+        if "title" in fields_set and self.title is None:
+            raise ValueError("title must not be null")
+        if "done" in fields_set and self.done is None:
+            raise ValueError("done must not be null")
+        return self
 
 
 class Todo(BaseModel):
@@ -38,7 +52,9 @@ def health() -> dict[str, str]:
 
 @app.get("/todos")
 def list_todos(
-    done: bool | None = None, search: str | None = Query(default=None, min_length=1)
+    done: bool | None = None,
+    search: str | None = Query(default=None, min_length=1),
+    sort_by: Literal["title"] | None = None,
 ) -> list[Todo]:
     todos = list(_todos.values())
     if done is not None:
@@ -46,6 +62,8 @@ def list_todos(
     if search is not None:
         search_term = search.casefold()
         todos = [todo for todo in todos if search_term in todo.title.casefold()]
+    if sort_by == "title":
+        todos.sort(key=lambda todo: todo.title)
     return todos
 
 
@@ -69,7 +87,7 @@ def get_todo(todo_id: int) -> Todo:
 def update_todo(todo_id: int, body: TodoUpdate) -> Todo:
     if todo_id not in _todos:
         raise HTTPException(status_code=404, detail="Todo not found")
-    todo = _todos[todo_id].model_copy(update={"done": body.done})
+    todo = _todos[todo_id].model_copy(update=body.model_dump(exclude_unset=True))
     _todos[todo_id] = todo
     return todo
 
