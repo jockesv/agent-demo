@@ -1,0 +1,93 @@
+# Hands GitHub events to the Foundry agents. Only IDs travel in the payload; the agents fetch the text.
+# Signs in to Azure with OIDC as a managed identity bound to the `agents` environment: no secrets.
+name: agent-dispatch
+
+on:
+  issues:
+    types: [opened, labeled]
+  issue_comment:
+    types: [created]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  # One queue per issue/PR and agent. A newer event waits for the running dispatch, never cancels it.
+  group: dispatch-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    outputs:
+      agent: ${{ steps.pick.outputs.agent }}
+    steps:
+      - id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          LABEL: ${{ github.event.label.name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          IS_PR_COMMENT: ${{ github.event.issue.pull_request != null }}
+          ISSUE_LABELS: ${{ toJSON(github.event.issue.labels.*.name) }}
+          COMMENTER_ASSOC: ${{ github.event.comment.author_association }}
+          REVIEW_STATE: ${{ github.event.review.state }}
+          REVIEWER_ASSOC: ${{ github.event.review.author_association }}
+          REPO: ${{ github.repository }}
+          REFINER_TRIGGER: ${{ vars.REFINER_TRIGGER }}
+        run: |
+          agent=""
+          trusted() { case "$1" in OWNER|MEMBER|COLLABORATOR) return 0;; *) return 1;; esac; }
+          agent_pr() { case "$HEAD_REF" in agent/issue-*) [ "$HEAD_REPO" = "$REPO" ];; *) return 1;; esac; }
+          case "$EVENT.$ACTION" in
+            issues.opened) agent=refiner ;;   # replaced by a Foundry routine when one is configured
+            issues.labeled) [ "$LABEL" = "ready-for-dev" ] && agent=coder ;;
+            issue_comment.created)
+              # A human answers the refiner's question.
+              if [ "$IS_PR_COMMENT" = "false" ] && trusted "$COMMENTER_ASSOC" &&
+                 echo "$ISSUE_LABELS" | grep -q '"needs-refinement"'; then agent=refiner; fi ;;
+            pull_request.opened|pull_request.synchronize|pull_request.reopened)
+              agent_pr && agent=reviewer ;;
+            pull_request.labeled)
+              agent_pr && [ "$LABEL" = "changes-requested" ] && agent=coder ;;
+            pull_request_review.submitted)
+              agent_pr && [ "$REVIEW_STATE" = "changes_requested" ] && trusted "$REVIEWER_ASSOC" && agent=coder ;;
+          esac
+          if [ "$EVENT" = "issues" ] && [ "$ACTION" = "opened" ] && [ "$REFINER_TRIGGER" = "routine" ]; then
+            agent=""   # the Foundry routine handles new issues
+          fi
+          echo "agent=$agent" >> "$GITHUB_OUTPUT"
+          echo "route: $EVENT.$ACTION -> ${agent:-nothing}"
+
+  dispatch:
+    needs: route
+    if: needs.route.outputs.agent != ''
+    runs-on: ubuntu-latest
+    environment: agents
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Invoke ${{ needs.route.outputs.agent }}
+        env:
+          ENDPOINT: ${{ vars.FOUNDRY_PROJECT_ENDPOINT }}
+          AGENT: ${{ needs.route.outputs.agent }}
+        run: |
+          TOKEN=$(az account get-access-token --resource https://ai.azure.com --query accessToken -o tsv)
+          jq -c '{event: (env.GITHUB_EVENT_NAME + "." + .action), repo: env.GITHUB_REPOSITORY,
+                  number: (.pull_request.number // .issue.number)}' "$GITHUB_EVENT_PATH" > body.json
+          cat body.json
+          code=$(curl -s -o out.json -w '%{http_code}' -X POST \
+            "$ENDPOINT/agents/$AGENT/endpoint/protocols/invocations?api-version=v1" \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" --data @body.json)
+          echo "HTTP $code"; cat out.json; echo
+          # 202 accepted, 409 already running: both fine.
+          case "$code" in 2*|409) ;; *) exit 1 ;; esac
