@@ -33,6 +33,29 @@ def test_get_missing_returns_404():
     assert client.get("/todos/99").status_code == 404
 
 
+def test_update_todo_and_get_persisted_change():
+    todo = client.post("/todos", json={"title": "Buy milk"}).json()
+
+    response = client.patch(f"/todos/{todo['id']}", json={"done": True})
+
+    updated_todo = {**todo, "done": True}
+    assert response.status_code == 200
+    assert response.json() == updated_todo
+    assert client.get(f"/todos/{todo['id']}").json() == updated_todo
+    assert client.get("/todos").json() == [updated_todo]
+
+
+def test_update_missing_todo_returns_404():
+    assert client.patch("/todos/99", json={"done": True}).status_code == 404
+
+
+@pytest.mark.parametrize("body", [{}, {"done": "true"}, {"done": 1}])
+def test_update_rejects_missing_or_invalid_done(body):
+    todo_id = client.post("/todos", json={"title": "Buy milk"}).json()["id"]
+
+    assert client.patch(f"/todos/{todo_id}", json=body).status_code == 422
+
+
 def test_delete():
     todo_id = client.post("/todos", json={"title": "x"}).json()["id"]
     assert client.delete(f"/todos/{todo_id}").status_code == 204

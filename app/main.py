@@ -10,6 +10,10 @@ class TodoIn(BaseModel):
     title: str = Field(min_length=1, max_length=200)
 
 
+class TodoUpdate(BaseModel):
+    done: bool = Field(strict=True)
+
+
 class Todo(BaseModel):
     id: int
     title: str
@@ -51,6 +55,15 @@ def get_todo(todo_id: int) -> Todo:
     if todo_id not in _todos:
         raise HTTPException(status_code=404, detail="Todo not found")
     return _todos[todo_id]
+
+
+@app.patch("/todos/{todo_id}")
+def update_todo(todo_id: int, body: TodoUpdate) -> Todo:
+    if todo_id not in _todos:
+        raise HTTPException(status_code=404, detail="Todo not found")
+    todo = _todos[todo_id].model_copy(update={"done": body.done})
+    _todos[todo_id] = todo
+    return todo
 
 
 @app.delete("/todos/{todo_id}", status_code=status.HTTP_204_NO_CONTENT)
