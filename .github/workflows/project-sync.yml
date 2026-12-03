@@ -1,0 +1,97 @@
+# Keeps the "Agent demo" project board in step with the agents' labels.
+# One card per issue; events on an agent pull request (agent/issue-N) move the card for issue N.
+# The status is always computed from the current state in GitHub, never from the event payload,
+# so out-of-order or skipped runs still end up right.
+name: project-sync
+
+on:
+  issues:
+    types: [opened, reopened, closed, labeled, unlabeled]
+  pull_request:
+    types: [opened, reopened, closed, labeled, unlabeled]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: project-sync-${{ github.event.issue.number || github.event.pull_request.head.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    # The board lives on a user account, which neither GITHUB_TOKEN nor the agents' App can reach.
+    # Fork pull requests get no secrets, so they are skipped.
+    if: ${{ github.event_name == 'issues' || github.event.pull_request.head.repo.full_name == github.repository }}
+    steps:
+      - name: Work out issue and status
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          IS_PR_ISSUE: ${{ github.event.issue.pull_request != null }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -eu
+          R="$GITHUB_REPOSITORY"
+          has() { echo "$labels" | grep -qx "$1"; }
+          if [ "$EVENT" = "issues" ]; then
+            [ "$IS_PR_ISSUE" = "true" ] && { echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0; }
+            n="$ISSUE_NUMBER"
+            json=$(gh api "repos/$R/issues/$n")
+            labels=$(echo "$json" | jq -r '.labels[].name')
+            if [ "$(echo "$json" | jq -r .state)" = "closed" ]; then s="Klar"
+            elif has agent-blocked; then s="Blockerad"
+            elif has needs-refinement; then s="Behöver svar"
+            elif has agent-approved; then s="Agentgodkänd"
+            elif has in-review || has changes-requested; then
+              # The pull request carries the finer state; leave the card to its events.
+              s="Granskas"
+              pr=$(gh api "repos/$R/pulls?head=${R%%/*}:agent/issue-$n&state=open" --jq '.[0].number // empty')
+              if [ -n "$pr" ]; then
+                plabels=$(gh api "repos/$R/issues/$pr" --jq '.labels[].name')
+                echo "$plabels" | grep -qx agent-approved && s="Agentgodkänd"
+                echo "$plabels" | grep -qx agent-blocked && s="Blockerad"
+              fi
+            elif has ready-for-dev; then s="Redo"
+            else s="Ny"; fi
+          else
+            case "$HEAD_REF" in agent/issue-*) n="${HEAD_REF#agent/issue-}" ;; *) echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0 ;; esac
+            json=$(gh api "repos/$R/pulls/$PR_NUMBER")
+            labels=$(echo "$json" | jq -r '.labels[].name')
+            if [ "$(echo "$json" | jq -r .merged)" = "true" ]; then s="Klar"
+            elif [ "$(echo "$json" | jq -r .state)" = "closed" ]; then s="Redo"
+            elif has agent-blocked; then s="Blockerad"
+            elif has agent-approved; then s="Agentgodkänd"
+            else s="Granskas"; fi
+          fi
+          echo "issue=$n" >> "$GITHUB_OUTPUT"
+          echo "status=$s" >> "$GITHUB_OUTPUT"
+          echo "issue #$n -> $s"
+
+      - name: Move the card
+        if: steps.state.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+          READ_TOKEN: ${{ github.token }}
+          PROJECT_ID: ${{ vars.PROJECT_ID }}
+          FIELD_ID: ${{ vars.PROJECT_STATUS_FIELD_ID }}
+          N: ${{ steps.state.outputs.issue }}
+          STATUS: ${{ steps.state.outputs.status }}
+        run: |
+          set -eu
+          if [ -z "$GH_TOKEN" ]; then echo "PROJECT_TOKEN is not set; nothing to do"; exit 0; fi
+          node=$(GH_TOKEN="$READ_TOKEN" gh api "repos/$GITHUB_REPOSITORY/issues/$N" --jq .node_id)
+          option=$(gh api graphql -f query='query($f: ID!) { node(id: $f) { ... on ProjectV2SingleSelectField { options { id name } } } }' \
+            -f f="$FIELD_ID" --jq ".data.node.options[] | select(.name == env.STATUS) | .id")
+          [ -n "$option" ] || { echo "no column called '$STATUS'"; exit 1; }
+          item=$(gh api graphql -f query='mutation($p: ID!, $c: ID!) { addProjectV2ItemById(input: {projectId: $p, contentId: $c}) { item { id } } }' \
+            -f p="$PROJECT_ID" -f c="$node" --jq .data.addProjectV2ItemById.item.id)
+          gh api graphql -f query='mutation($p: ID!, $i: ID!, $f: ID!, $o: String!) {
+              updateProjectV2ItemFieldValue(input: {projectId: $p, itemId: $i, fieldId: $f, value: {singleSelectOptionId: $o}}) { projectV2Item { id } } }' \
+            -f p="$PROJECT_ID" -f i="$item" -f f="$FIELD_ID" -f o="$option" --silent
+          echo "issue #$N is now in '$STATUS'"
