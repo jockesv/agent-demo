@@ -1,5 +1,7 @@
 """A small in-memory todo API used as the playground for the agent team."""
 
+from typing import Literal
+
 from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel, Field, StrictBool
 
@@ -37,8 +39,11 @@ def health() -> dict[str, str]:
 
 
 @app.get("/todos")
-def list_todos() -> list[Todo]:
-    return list(_todos.values())
+def list_todos(sort_by: Literal["title"] | None = None) -> list[Todo]:
+    todos = list(_todos.values())
+    if sort_by == "title":
+        todos.sort(key=lambda todo: todo.title)
+    return todos
 
 
 @app.post("/todos", status_code=status.HTTP_201_CREATED)

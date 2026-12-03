@@ -25,6 +25,23 @@ def test_create_and_list():
     assert client.get("/todos").json() == [r.json()]
 
 
+def test_list_todos_sorted_by_title():
+    titles = ["Zebra", "Apple", "Mango"]
+    created = [client.post("/todos", json={"title": title}).json() for title in titles]
+
+    response = client.get("/todos?sort_by=title")
+
+    assert [todo["title"] for todo in response.json()] == ["Apple", "Mango", "Zebra"]
+    assert response.json() == [created[1], created[2], created[0]]
+
+
+def test_list_todos_without_sort_by_preserves_creation_order():
+    titles = ["Zebra", "Apple", "Mango"]
+    created = [client.post("/todos", json={"title": title}).json() for title in titles]
+
+    assert client.get("/todos").json() == created
+
+
 def test_create_rejects_empty_title():
     assert client.post("/todos", json={"title": ""}).status_code == 422
 
