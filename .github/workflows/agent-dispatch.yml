@@ -24,6 +24,8 @@ concurrency:
 jobs:
   route:
     runs-on: ubuntu-latest
+    permissions:
+      issues: write   # only to mark issues from unknown authors with needs-triage
     outputs:
       agent: ${{ steps.pick.outputs.agent }}
     steps:
@@ -36,18 +38,26 @@ jobs:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           IS_PR_COMMENT: ${{ github.event.issue.pull_request != null }}
           ISSUE_LABELS: ${{ toJSON(github.event.issue.labels.*.name) }}
+          ISSUE_AUTHOR_ASSOC: ${{ github.event.issue.author_association }}
           COMMENTER_ASSOC: ${{ github.event.comment.author_association }}
           REVIEW_STATE: ${{ github.event.review.state }}
           REVIEWER_ASSOC: ${{ github.event.review.author_association }}
           REPO: ${{ github.repository }}
           REFINER_TRIGGER: ${{ vars.REFINER_TRIGGER }}
         run: |
-          agent=""
+          agent=""; triage=""
           trusted() { case "$1" in OWNER|MEMBER|COLLABORATOR) return 0;; *) return 1;; esac; }
           agent_pr() { case "$HEAD_REF" in agent/issue-*) [ "$HEAD_REPO" = "$REPO" ];; *) return 1;; esac; }
           case "$EVENT.$ACTION" in
-            issues.opened) agent=refiner ;;   # replaced by a Foundry routine when one is configured
-            issues.labeled) [ "$LABEL" = "ready-for-dev" ] && agent=coder ;;
+            issues.opened)
+              # The repository is public: only issues from people with write access start the chain.
+              # Others wait for a maintainer to add triage-approved (needs triage rights).
+              if trusted "$ISSUE_AUTHOR_ASSOC"; then agent=refiner; else triage=1; fi ;;
+            issues.labeled)
+              case "$LABEL" in
+                ready-for-dev) agent=coder ;;
+                triage-approved) agent=refiner ;;
+              esac ;;
             issue_comment.created)
               # A human answers the refiner's question.
               if [ "$IS_PR_COMMENT" = "false" ] && trusted "$COMMENTER_ASSOC" &&
@@ -63,7 +73,13 @@ jobs:
             agent=""   # the Foundry routine handles new issues
           fi
           echo "agent=$agent" >> "$GITHUB_OUTPUT"
-          echo "route: $EVENT.$ACTION -> ${agent:-nothing}"
+          echo "triage=$triage" >> "$GITHUB_OUTPUT"
+          echo "route: $EVENT.$ACTION -> ${agent:-nothing}${triage:+ (needs triage)}"
+      - if: steps.pick.outputs.triage == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: gh issue edit "$NUMBER" --add-label needs-triage -R "$GITHUB_REPOSITORY"
 
   dispatch:
     needs: route
