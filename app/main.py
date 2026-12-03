@@ -1,6 +1,6 @@
 """A small in-memory todo API used as the playground for the agent team."""
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, Query, status
 from pydantic import BaseModel, Field, StrictBool
 
 app = FastAPI(title="Todo API", version="0.1.0")
@@ -37,7 +37,9 @@ def health() -> dict[str, str]:
 
 
 @app.get("/todos")
-def list_todos(done: bool | None = None, search: str | None = None) -> list[Todo]:
+def list_todos(
+    done: bool | None = None, search: str | None = Query(default=None, min_length=1)
+) -> list[Todo]:
     todos = list(_todos.values())
     if done is not None:
         todos = [todo for todo in todos if todo.done is done]

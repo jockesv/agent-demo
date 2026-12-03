@@ -43,6 +43,10 @@ def test_list_todos_searches_title_case_insensitively():
     assert client.get("/todos?search=milk").json() == [matching]
 
 
+def test_list_todos_rejects_empty_search():
+    assert client.get("/todos?search=").status_code == 422
+
+
 def test_list_todos_combines_done_and_search_filters():
     client.post("/todos", json={"title": "Buy milk"})
     finished_match = client.post("/todos", json={"title": "Milk the cat"}).json()
