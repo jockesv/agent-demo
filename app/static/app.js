@@ -101,7 +101,7 @@ function render() {
   }
 }
 
-async function loadTodos() {
+async function loadTodos({ preserveError = false } = {}) {
   const params = new URLSearchParams();
   if (activeFilter !== "all") params.set("done", activeFilter);
   const search = searchInput.value.trim();
@@ -111,7 +111,7 @@ async function loadTodos() {
   try {
     const query = params.toString();
     todos = await request(`/todos${query ? `?${query}` : ""}`);
-    clearError();
+    if (!preserveError) clearError();
     render();
   } catch (error) {
     showError(`Could not load todos: ${error.message}`);
@@ -127,7 +127,7 @@ async function updateTodo(id, fields) {
     await loadTodos();
   } catch (error) {
     showError(`Could not update todo: ${error.message}`);
-    await loadTodos();
+    await loadTodos({ preserveError: true });
   }
 }
 
