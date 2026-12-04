@@ -3,6 +3,7 @@ import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
@@ -59,6 +60,7 @@ def test_frontend_controls_work_with_existing_todo_api():
     app_script = (Path(__file__).parents[1] / "app" / "static" / "app.js").read_text()
     initial_list_captured = threading.Event()
     release_initial_list = threading.Event()
+    sort_request_captured = threading.Event()
     first_list_request = True
     request_lock = threading.Lock()
 
@@ -73,6 +75,10 @@ def test_frontend_controls_work_with_existing_todo_api():
                 release_initial_list.set()
                 self._respond(200, b"released")
                 return
+
+            parsed_path = urlsplit(self.path)
+            if parsed_path.path == "/todos" and parse_qs(parsed_path.query).get("sort_by") == ["title"]:
+                sort_request_captured.set()
 
             hold_response = False
             if self.path == "/todos":
@@ -170,7 +176,7 @@ global.fetch = (url, options = {}) => originalFetch(new URL(url, process.argv[1]
 vm.runInThisContext(require("fs").readFileSync(0, "utf8"), { filename: "app.js" });
 const rows = () => elements["#todo-list"].children.filter((child) => child.classList.contains("todo-item"));
 const button = (row, label) => row.children[3].children.find((item) => item.getAttribute("aria-label") === label);
-const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
 (async () => {
   await originalFetch(new URL("/__ready", process.argv[1]));
   for (const invalidTitle of ["", "x".repeat(201)]) {
@@ -191,7 +197,8 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
   elements["#search-input"].value = ""; await elements["#search-input"].dispatch("input");
   await new Promise((resolve) => setTimeout(resolve, 210));
   elements["#sort-select"].value = "title"; await elements["#sort-select"].dispatch("change");
-  assert.equal(rows()[0].children[1].textContent, "Apple task");
+  for (let attempt = 0; attempt < 100 && rows()[0]?.children[1].textContent !== "Apple task"; attempt++) await tick();
+  assert.equal(rows()[0].children[1].textContent, "Apple task", "title sort should place Apple task before zebra task");
 
   rows()[0].children[0].checked = true; await rows()[0].children[0].dispatch("change");
   assert.equal(rows().length, 1);
@@ -220,6 +227,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
         )
         assert result.returncode == 0, result.stdout + result.stderr
         assert "frontend/API integration passed" in result.stdout
+        assert sort_request_captured.wait(timeout=1), "frontend did not request title sorting from the API"
         assert client.get("/todos").json() == [{"id": 1, "title": "zebra task", "done": False}]
     finally:
         release_initial_list.set()
