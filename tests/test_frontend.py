@@ -57,10 +57,30 @@ def test_todo_api_supports_frontend_operations_and_filters():
 def test_frontend_controls_work_with_existing_todo_api():
     """Drive the shipped UI in Node, forwarding its requests to the real FastAPI app."""
     app_script = (Path(__file__).parents[1] / "app" / "static" / "app.js").read_text()
+    initial_list_captured = threading.Event()
+    release_initial_list = threading.Event()
+    first_list_request = True
+    request_lock = threading.Lock()
 
     class ApiProxyHandler(BaseHTTPRequestHandler):
         def do_GET(self):
-            self._forward()
+            nonlocal first_list_request
+            if self.path == "/__ready":
+                assert initial_list_captured.wait(timeout=5), "initial list request did not start"
+                self._respond(200, b"ready")
+                return
+            if self.path == "/__release":
+                release_initial_list.set()
+                self._respond(200, b"released")
+                return
+
+            hold_response = False
+            if self.path == "/todos":
+                with request_lock:
+                    if first_list_request:
+                        first_list_request = False
+                        hold_response = True
+            self._forward(hold_response=hold_response)
 
         def do_POST(self):
             self._forward()
@@ -71,7 +91,13 @@ def test_frontend_controls_work_with_existing_todo_api():
         def do_DELETE(self):
             self._forward()
 
-        def _forward(self):
+        def _respond(self, status_code, content):
+            self.send_response(status_code)
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+        def _forward(self, hold_response=False):
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length else None
             response = client.request(
@@ -85,6 +111,9 @@ def test_frontend_controls_work_with_existing_todo_api():
                 },
             )
             content = response.content
+            if hold_response:
+                initial_list_captured.set()
+                assert release_initial_list.wait(timeout=5), "initial list response was not released"
             self.send_response(response.status_code)
             if "content-type" in response.headers:
                 self.send_header("Content-Type", response.headers["content-type"])
@@ -108,10 +137,10 @@ class Element {
   }
   get classList() {
     return {
-      add: (...names) => { this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...names])].join(" "); },
-      remove: (...names) => { this.className = this.className.split(/\s+/).filter((name) => name && !names.includes(name)).join(" "); },
-      toggle: (name, force) => { const has = this.className.split(/\s+/).includes(name); const enabled = force === undefined ? !has : force; if (enabled) this.classList.add(name); else this.classList.remove(name); return enabled; },
-      contains: (name) => this.className.split(/\s+/).includes(name),
+      add: (...names) => { this.className = [...new Set([...this.className.split(" ").filter(Boolean), ...names])].join(" "); },
+      remove: (...names) => { this.className = this.className.split(" ").filter((name) => name && !names.includes(name)).join(" "); },
+      toggle: (name, force) => { const has = this.className.split(" ").includes(name); const enabled = force === undefined ? !has : force; if (enabled) this.classList.add(name); else this.classList.remove(name); return enabled; },
+      contains: (name) => this.className.split(" ").includes(name),
     };
   }
   append(...items) { for (const item of items) { item.parent = this; this.children.push(item); } }
@@ -142,7 +171,7 @@ const rows = () => elements["#todo-list"].children.filter((child) => child.class
 const button = (row, label) => row.children[3].children.find((item) => item.getAttribute("aria-label") === label);
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 (async () => {
-  await tick();
+  await fetch(new URL("/__ready", process.argv[1]));
   for (const invalidTitle of ["", "x".repeat(201)]) {
     elements["#new-title"].value = invalidTitle; await elements["#create-form"].dispatch("submit");
     assert(elements["#notice"].textContent.includes("between 1 and 200 characters"));
@@ -150,6 +179,9 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
   elements["#new-title"].value = "zebra task"; await elements["#create-form"].dispatch("submit");
   elements["#new-title"].value = "Apple task"; await elements["#create-form"].dispatch("submit");
   assert.equal(rows().length, 2);
+  await fetch(new URL("/__release", process.argv[1]));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(rows().length, 2, "a stale initial response must not overwrite newly created todos");
 
   await tabs.find((tab) => tab.dataset.filter === "false").dispatch("click");
   elements["#search-input"].value = "APPLE"; await elements["#search-input"].dispatch("input");
@@ -189,6 +221,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
         assert "frontend/API integration passed" in result.stdout
         assert client.get("/todos").json() == [{"id": 1, "title": "zebra task", "done": False}]
     finally:
+        release_initial_list.set()
         server.shutdown()
         server.server_close()
         thread.join()

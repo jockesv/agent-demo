@@ -8,6 +8,7 @@ const notice = document.querySelector("#notice");
 let activeFilter = "all";
 let todos = [];
 let searchTimer;
+let loadGeneration = 0;
 
 function showError(message) {
   notice.classList.remove("detail-notice");
@@ -102,6 +103,7 @@ function render() {
 }
 
 async function loadTodos({ preserveError = false } = {}) {
+  const generation = ++loadGeneration;
   const params = new URLSearchParams();
   if (activeFilter !== "all") params.set("done", activeFilter);
   const search = searchInput.value.trim();
@@ -110,13 +112,17 @@ async function loadTodos({ preserveError = false } = {}) {
   list.setAttribute("aria-busy", "true");
   try {
     const query = params.toString();
-    todos = await request(`/todos${query ? `?${query}` : ""}`);
+    const result = await request(`/todos${query ? `?${query}` : ""}`);
+    // A slower earlier request must not replace a newer list (for example, the
+    // initial load completing after a create has already triggered a refresh).
+    if (generation !== loadGeneration) return;
+    todos = result;
     if (!preserveError) clearError();
     render();
   } catch (error) {
-    showError(`Could not load todos: ${error.message}`);
+    if (generation === loadGeneration) showError(`Could not load todos: ${error.message}`);
   } finally {
-    list.setAttribute("aria-busy", "false");
+    if (generation === loadGeneration) list.setAttribute("aria-busy", "false");
   }
 }
 
