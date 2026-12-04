@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, Query, status
 from pydantic import BaseModel, Field, StrictBool, model_validator
 
 app = FastAPI(title="Todo API", version="0.1.0")
@@ -51,8 +51,17 @@ def health() -> dict[str, str]:
 
 
 @app.get("/todos")
-def list_todos(sort_by: Literal["title"] | None = None) -> list[Todo]:
+def list_todos(
+    done: bool | None = None,
+    search: str | None = Query(default=None, min_length=1),
+    sort_by: Literal["title"] | None = None,
+) -> list[Todo]:
     todos = list(_todos.values())
+    if done is not None:
+        todos = [todo for todo in todos if todo.done is done]
+    if search is not None:
+        search_term = search.casefold()
+        todos = [todo for todo in todos if search_term in todo.title.casefold()]
     if sort_by == "title":
         todos.sort(key=lambda todo: todo.title)
     return todos
