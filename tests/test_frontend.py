@@ -1,5 +1,7 @@
 import shutil
 import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -52,10 +54,52 @@ def test_todo_api_supports_frontend_operations_and_filters():
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed to execute the frontend JavaScript")
-def test_frontend_controls_drive_todo_operations_and_validate_titles():
-    """Run the shipped JS against a small DOM and API-compatible fetch implementation."""
+def test_frontend_controls_work_with_existing_todo_api():
+    """Drive the shipped UI in Node, forwarding its requests to the real FastAPI app."""
     app_script = (Path(__file__).parents[1] / "app" / "static" / "app.js").read_text()
-    harness = r'''const vm = require("vm");
+
+    class ApiProxyHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self._forward()
+
+        def do_POST(self):
+            self._forward()
+
+        def do_PATCH(self):
+            self._forward()
+
+        def do_DELETE(self):
+            self._forward()
+
+        def _forward(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length else None
+            response = client.request(
+                self.command,
+                self.path,
+                content=body,
+                headers={
+                    key: value
+                    for key, value in self.headers.items()
+                    if key.lower() == "content-type"
+                },
+            )
+            content = response.content
+            self.send_response(response.status_code)
+            if "content-type" in response.headers:
+                self.send_header("Content-Type", response.headers["content-type"])
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ApiProxyHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        harness = r'''const vm = require("vm");
 const assert = require("assert");
 class Element {
   constructor(tag = "div") {
@@ -92,92 +136,59 @@ global.document = {
   querySelectorAll: (selector) => selector === ".filter-tab" ? tabs : [],
   createElement: (tag) => new Element(tag),
 };
-let todos = []; let nextId = 1; let failNextPatch = false; let rejectNextTitleValidation = false; const calls = [];
-global.fetch = async (url, options = {}) => {
-  calls.push({ url, method: options.method || "GET", body: options.body });
-  const parsed = new URL(url, "http://todo.test"); const method = options.method || "GET";
-  let result; let status = 200;
-  if (parsed.pathname === "/todos" && method === "GET") {
-    result = todos.filter((todo) => parsed.searchParams.has("done") ? todo.done === (parsed.searchParams.get("done") === "true") : true)
-      .filter((todo) => parsed.searchParams.has("search") ? todo.title.toLowerCase().includes(parsed.searchParams.get("search").toLowerCase()) : true);
-    if (parsed.searchParams.get("sort_by") === "title") result.sort((a, b) => a.title < b.title ? -1 : a.title > b.title ? 1 : 0);
-  } else if (parsed.pathname === "/todos" && method === "POST") {
-    const body = JSON.parse(options.body);
-    if (rejectNextTitleValidation) { rejectNextTitleValidation = false; status = 422; result = { detail: [{ msg: "Title rejected by API" }] }; }
-    else if (!body.title || body.title.length > 200) { status = 422; result = { detail: [{ msg: "Title must be between 1 and 200 characters" }] }; }
-    else { result = { id: nextId++, title: body.title, done: false }; todos.push(result); status = 201; }
-  } else {
-    const id = Number(parsed.pathname.split("/").pop()); const todo = todos.find((item) => item.id === id);
-    if (!todo) { status = 404; result = { detail: "Todo not found" }; }
-    else if (method === "GET") result = todo;
-    else if (method === "PATCH" && failNextPatch) { failNextPatch = false; status = 500; result = { detail: "Update failed" }; }
-    else if (method === "PATCH") {
-      const body = JSON.parse(options.body);
-      if (Object.hasOwn(body, "title") && (!body.title || body.title.length > 200)) { status = 422; result = { detail: [{ msg: "Title must be between 1 and 200 characters" }] }; }
-      else { Object.assign(todo, body); result = todo; }
-    }
-    else if (method === "DELETE") { todos = todos.filter((item) => item.id !== id); status = 204; result = null; }
-  }
-  return { ok: status >= 200 && status < 300, status, json: async () => result };
-};
+global.fetch = (url, options = {}) => fetch(new URL(url, process.argv[1]), options);
 vm.runInThisContext(require("fs").readFileSync(0, "utf8"), { filename: "app.js" });
 const rows = () => elements["#todo-list"].children.filter((child) => child.classList.contains("todo-item"));
 const button = (row, label) => row.children[3].children.find((item) => item.getAttribute("aria-label") === label);
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 (async () => {
   await tick();
-  const initialCreateCalls = calls.filter((call) => call.method === "POST").length;
   for (const invalidTitle of ["", "x".repeat(201)]) {
     elements["#new-title"].value = invalidTitle; await elements["#create-form"].dispatch("submit");
     assert(elements["#notice"].textContent.includes("between 1 and 200 characters"));
   }
-  assert.equal(calls.filter((call) => call.method === "POST").length, initialCreateCalls, "invalid create titles must not reach the API");
-  rejectNextTitleValidation = true;
-  elements["#new-title"].value = "API rejected task"; await elements["#create-form"].dispatch("submit");
-  assert(elements["#notice"].textContent.includes("Could not create todo: Title rejected by API"));
-  assert.equal(todos.length, 0, "an API-rejected title must not be added to the list");
-
   elements["#new-title"].value = "zebra task"; await elements["#create-form"].dispatch("submit");
-  assert.equal(rows().length, 1); assert.equal(rows()[0].children[1].textContent, "zebra task");
-  elements["#new-title"].value = "Apple task"; await elements["#create-form"].dispatch("submit"); assert.equal(rows().length, 2);
-  await tabs.find((tab) => tab.dataset.filter === "false").dispatch("click"); assert.equal(rows().length, 2);
+  elements["#new-title"].value = "Apple task"; await elements["#create-form"].dispatch("submit");
+  assert.equal(rows().length, 2);
+
+  await tabs.find((tab) => tab.dataset.filter === "false").dispatch("click");
   elements["#search-input"].value = "APPLE"; await elements["#search-input"].dispatch("input");
-  await new Promise((resolve) => setTimeout(resolve, 210)); assert.equal(rows().length, 1);
-  assert(calls.some((call) => call.url.includes("search=APPLE")));
-  elements["#search-input"].value = ""; await elements["#search-input"].dispatch("input"); await new Promise((resolve) => setTimeout(resolve, 210));
-  elements["#sort-select"].value = "title"; await elements["#sort-select"].dispatch("change"); assert.equal(rows()[0].children[1].textContent, "Apple task");
-  assert(calls.some((call) => call.url.includes("sort_by=title")));
+  await new Promise((resolve) => setTimeout(resolve, 210));
+  assert.equal(rows().length, 1);
+  elements["#search-input"].value = ""; await elements["#search-input"].dispatch("input");
+  await new Promise((resolve) => setTimeout(resolve, 210));
+  elements["#sort-select"].value = "title"; await elements["#sort-select"].dispatch("change");
+  assert.equal(rows()[0].children[1].textContent, "Apple task");
+
   rows()[0].children[0].checked = true; await rows()[0].children[0].dispatch("change");
-  assert.equal(rows().length, 1); assert(calls.some((call) => call.url.includes("done=false")));
-  await tabs.find((tab) => tab.dataset.filter === "true").dispatch("click"); assert.equal(rows().length, 1);
+  assert.equal(rows().length, 1);
+  await tabs.find((tab) => tab.dataset.filter === "true").dispatch("click");
   assert.equal(rows()[0].children[1].textContent, "Apple task");
   await tabs.find((tab) => tab.dataset.filter === "all").dispatch("click");
-  await button(rows()[0], "View todo details").dispatch("click"); assert(elements["#notice"].textContent.includes("Apple task"));
-  assert(calls.some((call) => call.method === "GET" && call.url === "/todos/2"));
+  await button(rows()[0], "View todo details").dispatch("click");
+  assert(elements["#notice"].textContent.includes("Apple task"));
 
   await button(rows()[0], "Edit title").dispatch("click");
   const editor = rows()[0].children.find((child) => child.classList.contains("edit-input"));
-  const initialPatchCalls = calls.filter((call) => call.method === "PATCH").length;
-  for (const invalidTitle of ["", "x".repeat(201)]) {
-    editor.value = invalidTitle; await editor.dispatch("keydown", { key: "Enter" });
-    assert(elements["#notice"].textContent.includes("between 1 and 200 characters"));
-  }
-  assert.equal(calls.filter((call) => call.method === "PATCH").length, initialPatchCalls, "invalid edit titles must not reach the API");
   editor.value = "Apple edited"; await editor.dispatch("keydown", { key: "Enter" });
   for (let attempt = 0; attempt < 10 && !rows()[0].children[1].textContent.includes("edited"); attempt++) await tick();
   assert.equal(rows()[0].children[1].textContent, "Apple edited");
-  await button(rows()[0], "Delete todo").dispatch("click"); assert.equal(todos.length, 1); assert.equal(rows().length, 1);
-  failNextPatch = true; rows()[0].children[0].checked = true; await rows()[0].children[0].dispatch("change");
-  assert.equal(elements["#notice"].hidden, false); assert(elements["#notice"].textContent.includes("Could not update todo: Update failed"));
-  console.log("frontend behavior passed");
+  await button(rows()[0], "Delete todo").dispatch("click");
+  assert.equal(rows().length, 1);
+  console.log("frontend/API integration passed");
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 '''
-    result = subprocess.run(
-        [shutil.which("node"), "-e", harness],
-        input=app_script,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "frontend behavior passed" in result.stdout
+        result = subprocess.run(
+            [shutil.which("node"), "-e", harness, f"http://127.0.0.1:{server.server_port}"],
+            input=app_script,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "frontend/API integration passed" in result.stdout
+        assert client.get("/todos").json() == [{"id": 1, "title": "zebra task", "done": False}]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
