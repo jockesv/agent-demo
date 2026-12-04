@@ -165,13 +165,14 @@ global.document = {
   querySelectorAll: (selector) => selector === ".filter-tab" ? tabs : [],
   createElement: (tag) => new Element(tag),
 };
-global.fetch = (url, options = {}) => fetch(new URL(url, process.argv[1]), options);
+const originalFetch = global.fetch;
+global.fetch = (url, options = {}) => originalFetch(new URL(url, process.argv[1]), options);
 vm.runInThisContext(require("fs").readFileSync(0, "utf8"), { filename: "app.js" });
 const rows = () => elements["#todo-list"].children.filter((child) => child.classList.contains("todo-item"));
 const button = (row, label) => row.children[3].children.find((item) => item.getAttribute("aria-label") === label);
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 (async () => {
-  await fetch(new URL("/__ready", process.argv[1]));
+  await originalFetch(new URL("/__ready", process.argv[1]));
   for (const invalidTitle of ["", "x".repeat(201)]) {
     elements["#new-title"].value = invalidTitle; await elements["#create-form"].dispatch("submit");
     assert(elements["#notice"].textContent.includes("between 1 and 200 characters"));
@@ -179,7 +180,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
   elements["#new-title"].value = "zebra task"; await elements["#create-form"].dispatch("submit");
   elements["#new-title"].value = "Apple task"; await elements["#create-form"].dispatch("submit");
   assert.equal(rows().length, 2);
-  await fetch(new URL("/__release", process.argv[1]));
+  await originalFetch(new URL("/__release", process.argv[1]));
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(rows().length, 2, "a stale initial response must not overwrite newly created todos");
 
