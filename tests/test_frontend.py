@@ -52,7 +52,7 @@ def test_todo_api_supports_frontend_operations_and_filters():
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed to execute the frontend JavaScript")
-def test_frontend_controls_drive_todo_operations_and_preserve_update_errors():
+def test_frontend_controls_drive_todo_operations_and_validate_titles():
     """Run the shipped JS against a small DOM and API-compatible fetch implementation."""
     app_script = (Path(__file__).parents[1] / "app" / "static" / "app.js").read_text()
     harness = r'''const vm = require("vm");
@@ -92,7 +92,7 @@ global.document = {
   querySelectorAll: (selector) => selector === ".filter-tab" ? tabs : [],
   createElement: (tag) => new Element(tag),
 };
-let todos = []; let nextId = 1; let failNextPatch = false; const calls = [];
+let todos = []; let nextId = 1; let failNextPatch = false; let rejectNextTitleValidation = false; const calls = [];
 global.fetch = async (url, options = {}) => {
   calls.push({ url, method: options.method || "GET", body: options.body });
   const parsed = new URL(url, "http://todo.test"); const method = options.method || "GET";
@@ -102,13 +102,20 @@ global.fetch = async (url, options = {}) => {
       .filter((todo) => parsed.searchParams.has("search") ? todo.title.toLowerCase().includes(parsed.searchParams.get("search").toLowerCase()) : true);
     if (parsed.searchParams.get("sort_by") === "title") result.sort((a, b) => a.title < b.title ? -1 : a.title > b.title ? 1 : 0);
   } else if (parsed.pathname === "/todos" && method === "POST") {
-    const body = JSON.parse(options.body); result = { id: nextId++, title: body.title, done: false }; todos.push(result); status = 201;
+    const body = JSON.parse(options.body);
+    if (rejectNextTitleValidation) { rejectNextTitleValidation = false; status = 422; result = { detail: [{ msg: "Title rejected by API" }] }; }
+    else if (!body.title || body.title.length > 200) { status = 422; result = { detail: [{ msg: "Title must be between 1 and 200 characters" }] }; }
+    else { result = { id: nextId++, title: body.title, done: false }; todos.push(result); status = 201; }
   } else {
     const id = Number(parsed.pathname.split("/").pop()); const todo = todos.find((item) => item.id === id);
     if (!todo) { status = 404; result = { detail: "Todo not found" }; }
     else if (method === "GET") result = todo;
     else if (method === "PATCH" && failNextPatch) { failNextPatch = false; status = 500; result = { detail: "Update failed" }; }
-    else if (method === "PATCH") { Object.assign(todo, JSON.parse(options.body)); result = todo; }
+    else if (method === "PATCH") {
+      const body = JSON.parse(options.body);
+      if (Object.hasOwn(body, "title") && (!body.title || body.title.length > 200)) { status = 422; result = { detail: [{ msg: "Title must be between 1 and 200 characters" }] }; }
+      else { Object.assign(todo, body); result = todo; }
+    }
     else if (method === "DELETE") { todos = todos.filter((item) => item.id !== id); status = 204; result = null; }
   }
   return { ok: status >= 200 && status < 300, status, json: async () => result };
@@ -119,6 +126,17 @@ const button = (row, label) => row.children[3].children.find((item) => item.getA
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 (async () => {
   await tick();
+  const initialCreateCalls = calls.filter((call) => call.method === "POST").length;
+  for (const invalidTitle of ["", "x".repeat(201)]) {
+    elements["#new-title"].value = invalidTitle; await elements["#create-form"].dispatch("submit");
+    assert(elements["#notice"].textContent.includes("between 1 and 200 characters"));
+  }
+  assert.equal(calls.filter((call) => call.method === "POST").length, initialCreateCalls, "invalid create titles must not reach the API");
+  rejectNextTitleValidation = true;
+  elements["#new-title"].value = "API rejected task"; await elements["#create-form"].dispatch("submit");
+  assert(elements["#notice"].textContent.includes("Could not create todo: Title rejected by API"));
+  assert.equal(todos.length, 0, "an API-rejected title must not be added to the list");
+
   elements["#new-title"].value = "zebra task"; await elements["#create-form"].dispatch("submit");
   assert.equal(rows().length, 1); assert.equal(rows()[0].children[1].textContent, "zebra task");
   elements["#new-title"].value = "Apple task"; await elements["#create-form"].dispatch("submit"); assert.equal(rows().length, 2);
@@ -136,9 +154,16 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
   await tabs.find((tab) => tab.dataset.filter === "all").dispatch("click");
   await button(rows()[0], "View todo details").dispatch("click"); assert(elements["#notice"].textContent.includes("Apple task"));
   assert(calls.some((call) => call.method === "GET" && call.url === "/todos/2"));
+
   await button(rows()[0], "Edit title").dispatch("click");
-  const editor = rows()[0].children.find((child) => child.classList.contains("edit-input")); editor.value = "Apple edited";
-  await editor.dispatch("keydown", { key: "Enter" });
+  const editor = rows()[0].children.find((child) => child.classList.contains("edit-input"));
+  const initialPatchCalls = calls.filter((call) => call.method === "PATCH").length;
+  for (const invalidTitle of ["", "x".repeat(201)]) {
+    editor.value = invalidTitle; await editor.dispatch("keydown", { key: "Enter" });
+    assert(elements["#notice"].textContent.includes("between 1 and 200 characters"));
+  }
+  assert.equal(calls.filter((call) => call.method === "PATCH").length, initialPatchCalls, "invalid edit titles must not reach the API");
+  editor.value = "Apple edited"; await editor.dispatch("keydown", { key: "Enter" });
   for (let attempt = 0; attempt < 10 && !rows()[0].children[1].textContent.includes("edited"); attempt++) await tick();
   assert.equal(rows()[0].children[1].textContent, "Apple edited");
   await button(rows()[0], "Delete todo").dispatch("click"); assert.equal(todos.length, 1); assert.equal(rows().length, 1);
